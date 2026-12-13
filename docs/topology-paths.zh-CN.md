@@ -37,18 +37,19 @@ SetStart + LoadObstacles + (SetGoals 或 LoadReferencePath)
 
 ### `GlobalGuidance::SetStart`、`LoadObstacles`
 
-`SetStart` 保存平面起点、航向 `yaw` 和速度向量 `v*(cos(yaw), sin(yaw))`。初始速度用于起点处的局部加速度检查和输出时间样条的边界条件。参考线入口可随后用参考线在当前位置的切向角覆盖 `orientation_`，速度向量仍来自 `SetStart`。 [起点设置](../src/global_guidance.cpp#L254)
+`SetStart` 保存平面起点、航向 `yaw` 和速度向量 `v*(cos(yaw), sin(yaw))`。初始速度用于起点处的局部加速度检查和输出时间样条的边界条件。参考线入口可随后用参考线在当前位置的切向角覆盖 `orientation_`，速度向量仍来自 `SetStart`。 [起点设置](../src/global_guidance.cpp#L284)
 
 动态障碍用当前中心 `positions_[0]`、未来中心 `positions_[1..N]` 和一个固定半径表示。若输入少于 `N+1` 个位置，`LoadObstacles` 取最后两项的位移，逐步外推至索引 `N`。补齐分支需要已有至少两个位置。更长的序列原样保留。静态障碍是二维半空间，允许侧为 `Aᵀp ≤ b`。 [障碍输入](../src/global_guidance.cpp#L109) · [障碍与目标类型](../include/guidance_planner/types/types.h)
 
 ### `SetGoals`、`LoadReferencePath`、`SampleAlongReferencePath`
 
 - `SetGoals` 拷贝调用方给出的目标状态和代价。
-- `LoadReferencePath` 从 `s_start` 到 `s_best = s_start + N*DT*reference_velocity_` 均匀取纵向索引 `i`，在每处用参考线单位切向旋转 90° 得到法向。横向索引 `j` 从 `-floor(grid_vert/2)` 到 `floor(grid_vert/2)`，目标偏移为 `road_width_left - width/2 + j*v_step`，其中 `width=left+right`，多列时 `v_step=width/(grid_vert-1)`。首行只放 `j=0`。纵列数量至少为 2，横向数量须为奇数，纵向步长须大于 0.05。
+- `LoadReferencePath` 从 `s_start` 到 `s_best = s_start + N*DT*reference_velocity_` 均匀取纵向索引 `i`，在每处用参考线单位切向逆时针旋转 90° 得到左法向。横向索引 `j` 从 `-floor(grid_vert/2)` 到 `floor(grid_vert/2)`，目标偏移为 `(left-right)/2 + j*v_step`，其中 `width=left+right`，多列时 `v_step=width/(grid_vert-1)`。首行只放 `j=0`，投影和过滤前共有 `1+(grid_long-1)*grid_vert` 个目标。纵向行数至少为 2，横向列数须为正奇数，纵向步长须大于 0.05。
+- 左宽 3 米、右宽 1 米且横向三列时，各列相对参考线的左法向偏移为 `-1、+1、+3` 米。中列 `j=0` 位于走廊中点，首行也用这个横向位置。若只设一列，间距置零，唯一一列同样位于走廊中点。
 - 参考线目标代价是 `2*abs(grid_long-1-i) + abs(j)`。例如三行三列时，三行依次是 `[4]`、`[3,2,3]`、`[1,0,1]`，末行的中心索引代价最低。所有目标最终都在 `k=N`，纵向索引只决定位置和代价。
 - `SampleAlongReferencePath` 只绑定走廊采样函数，可配合 `SetGoals` 使用。 `LoadReferencePath` 同时设置目标并绑定采样函数。在同一轮输入中，`SetGoals` 和 `LoadReferencePath` 二选一。 `Update()` 进入下一轮时会清除 `goals_set_` 标记。设置目标和切换采样器是两个独立操作。
 
-[目标网格](../src/global_guidance.cpp#L169) · [仅设置走廊采样](../src/global_guidance.cpp#L142)
+[目标网格](../src/global_guidance.cpp#L182) · [仅设置走廊采样](../src/global_guidance.cpp#L142)
 
 ### `PRM::Init`、`PRM::LoadData`
 
@@ -218,7 +219,7 @@ segment_value = dot(field, dr)
 
 每层先扫邻接表，跳过时间比当前节点早的邻居和本分支访问过的 ID。若看到当前目标，临时放入 `L`，从 `L` 构造一条 `GeometricPath` 放入 `T`，再弹出目标。随后第二遍邻接扫描递归进入其余符合条件的邻居，返回时弹出刚加入的节点。 `HasBeenVisited` 只在线性扫当前栈时比较 ID，因此其他分支可以再使用同一节点。两次扫描都允许相同时间索引。DFS 命中顺序由邻接表决定，目标直连优先于递归展开。
 
-设有效目标数为 `G`、`n_paths=K`，每目标最多记录 `K` 条，因此合并后最多 `G*K` 条候选。搜索没有成本排序、拓扑比较或可行性复检。若先找到的 `K` 条都落在同一类别，图中更晚才能找到的其他类别不会被补搜。 [搜索调用](../src/global_guidance.cpp#L267) · [DFS 实现](../src/graph_search.cpp#L14)
+设有效目标数为 `G`、`n_paths=K`，每目标最多记录 `K` 条，因此合并后最多 `G*K` 条候选。搜索没有成本排序、拓扑比较或可行性复检。若先找到的 `K` 条都落在同一类别，图中更晚才能找到的其他类别不会被补搜。 [搜索调用](../src/global_guidance.cpp#L297) · [DFS 实现](../src/graph_search.cpp#L14)
 
 ### `GlobalGuidance::PathSelectionCost`
 
@@ -228,11 +229,11 @@ segment_value = dot(field, dr)
 cost(path) = 1000 * goal.cost - path.Length3D()
 ```
 
-例如 `goal.cost=0` 时，时空长度为 `7` 的路径得 `-7`，会排在长度为 `5`、得 `-5` 的路径前面。不同代价经 `1000` 放大后仍和长度合成一个标量，因而并非严格先按目标代价分组再排序。等分路径没有规定稳定顺序。局部的 `RelativeSmoothness` 不参与这一步。 [全局排序代价](../src/global_guidance.cpp#L516) · [目标代价查找](../include/guidance_planner/types/types.h)
+例如 `goal.cost=0` 时，时空长度为 `7` 的路径得 `-7`，会排在长度为 `5`、得 `-5` 的路径前面。不同代价经 `1000` 放大后仍和长度合成一个标量，因而并非严格先按目标代价分组再排序。等分路径没有规定稳定顺序。局部的 `RelativeSmoothness` 不参与这一步。 [全局排序代价](../src/global_guidance.cpp#L546) · [目标代价查找](../include/guidance_planner/types/types.h)
 
 ### `GlobalGuidance::KeepTopologyDistinctPaths`
 
-输入是已排序候选列表。空列表直接返回。非空时先保留首条作为代表，之后从左到右扫描，逐个与已保留路径调用比较器。候选只要与一个代表等价就被淘汰；与所有代表都判异才加入。当保留数达到全局 `K` 时停止扫描。最终用保留结果覆盖 `paths_`，相对顺序沿用排序后的顺序。若共扫描 `P` 条、保留上限为 `K`，这一步最多量级为 `O(P*K)` 次拓扑比较，每次比较的代价由比较器、路径分段与障碍数决定。 [完整路径去重](../src/global_guidance.cpp#L661)
+输入是已排序候选列表。空列表直接返回。非空时先保留首条作为代表，之后从左到右扫描，逐个与已保留路径调用比较器。候选只要与一个代表等价就被淘汰；与所有代表都判异才加入。当保留数达到全局 `K` 时停止扫描。最终用保留结果覆盖 `paths_`，相对顺序沿用排序后的顺序。若共扫描 `P` 条、保留上限为 `K`，这一步最多量级为 `O(P*K)` 次拓扑比较，每次比较的代价由比较器、路径分段与障碍数决定。 [完整路径去重](../src/global_guidance.cpp#L691)
 
 例如 `K=3`，排序后由低分到高分得到 `A1、A2、B1、B2、C1、D1`，假定同字母等价、异字母均判异。依次保留 `A1`，淘汰 `A2`，保留 `B1`，淘汰 `B2`，保留 `C1` 后停止，`D1` 不参与比较。输出即 `A1、B1、C1`。如果只找到 A、B 两类则实际输出 2 条。 `K=0` 经主流程传给 DFS 时，递归入口立即返回，候选为空。
 
@@ -261,15 +262,15 @@ cost(path) = 1000 * goal.cost - path.Length3D()
 3. 未命中时取最小可用新 ID，最后分配颜色。匹配计数达到历史项数后，余下输出直接按新类别处理。实现没有把已匹配历史项移出候选，同一个历史项可被多条当前轨迹匹配，因此类别继承不是一一对应。
 4. 匹配只更新类别标记、颜色与选中历史，对 **当前输出顺序** 没有重新排序。上一帧几何也没有在这里整体平移或补连起点。
 
-[跨帧匹配](../src/global_guidance.cpp#L455) · [ID 分配器](../src/types/paths.cpp#L388)
+[跨帧匹配](../src/global_guidance.cpp#L485) · [ID 分配器](../src/types/paths.cpp#L388)
 
 ### `Update` 输出分支、`OverrideSelectedTrajectory` 和失败处理
 
-当前 `Update` 直接把 `outputs_[0]` 设为默认选中轨迹，顺序来自 `PathSelectionCost` 与全局去重。 `OrderOutputByHeuristic` 和 `OrderOutputByLearning` 的调用处于注释状态，所以 `selection_weights`、历史选中标记和 `use_learning` 不改变默认排序。有实现的启发式函数会组合目标成本、样条速度与加速度惩罚并调整历史选中项，当前只作为未接入主流程的函数保留。 [输出分支](../src/global_guidance.cpp#L396) · [启发式排序](../src/global_guidance.cpp#L525)
+当前 `Update` 直接把 `outputs_[0]` 设为默认选中轨迹，顺序来自 `PathSelectionCost` 与全局去重。 `OrderOutputByHeuristic` 和 `OrderOutputByLearning` 的调用处于注释状态，所以 `selection_weights`、历史选中标记和 `use_learning` 不改变默认排序。有实现的启发式函数会组合目标成本、样条速度与加速度惩罚并调整历史选中项，当前只作为未接入主流程的函数保留。 [输出分支](../src/global_guidance.cpp#L426) · [启发式排序](../src/global_guidance.cpp#L555)
 
-默认把整组输出复制到 `previous_outputs_`，只标记首项为选中。启用 `track_selected_homology_only` 时只缓存首项用于下一帧比较。 `OverrideSelectedTrajectory(topology_class,set_none)` 接收类别 ID，在线性搜索后更新 `selected_id_` 和历史选中标记，`set_none=true` 则取消选中。该函数按当前输出下标访问历史数组，追踪模式只留首项时，不能假定任意输出都有对应的历史槽位。 `GetGuidanceTrajectory(i)` 接收的是输出下标，默认取 `0`。 [覆盖选择和读取](../src/global_guidance.cpp#L722)
+默认把整组输出复制到 `previous_outputs_`，只标记首项为选中。启用 `track_selected_homology_only` 时只缓存首项用于下一帧比较。 `OverrideSelectedTrajectory(topology_class,set_none)` 接收类别 ID，在线性搜索后更新 `selected_id_` 和历史选中标记，`set_none=true` 则取消选中。该函数按当前输出下标访问历史数组，追踪模式只留首项时，不能假定任意输出都有对应的历史槽位。 `GetGuidanceTrajectory(i)` 接收的是输出下标，默认取 `0`。 [覆盖选择和读取](../src/global_guidance.cpp#L752)
 
-无候选时，`Update()` 会清空当前与历史输出，把 `selected_id_` 设为 `-1` 并返回 `false`。搜索阶段日志中的 “using last path” 不代表实际回退。若捕获 GSL 的 `IntegrationException`，异常分支清空几何路径和样条并返回 `false`，清理范围不同于无候选分支。调用方可用 `Update()` 的返回值和 `NumberOfGuidanceTrajectories()` 判读结果。 [失败分支](../src/global_guidance.cpp#L357) · [积分异常处理](../src/global_guidance.cpp#L443)
+无候选时，`Update()` 会清空当前与历史输出，把 `selected_id_` 设为 `-1` 并返回 `false`。搜索阶段日志中的 “using last path” 不代表实际回退。若捕获 GSL 的 `IntegrationException`，异常分支清空几何路径和样条并返回 `false`，清理范围不同于无候选分支。调用方可用 `Update()` 的返回值和 `NumberOfGuidanceTrajectories()` 判读结果。 [失败分支](../src/global_guidance.cpp#L387) · [积分异常处理](../src/global_guidance.cpp#L473)
 
 ## 8. 配置与定位入口
 
@@ -287,4 +288,4 @@ cost(path) = 1000 * goal.cost - path.Length3D()
 | 改了样条代价但首选顺序一样 | `spline_optimization/*` 作用于保留下来的路径。首选顺序由几何路径代价与拓扑去重决定。 |
 | 重规划后类别 ID 变化 | 分开查 `enable/dynamically_propagate_nodes` 的图节点传播与 `homotopy/track_selected_homology_only` 的历史匹配范围。 |
 
-调试时可用 `debug/output` 看样本接受、连接器替换和输出类别日志，用 `debug/visuals` 区分几何路径与平滑输出。 `visuals/visualize_all_samples` 显示成功采样点，`visuals/show_indices` 显示的是类别 ID，`visuals/visualize_homology` 请求所选比较器的可视化。 [可视化入口](../src/global_guidance.cpp#L820) · [PRM 可视化](../src/prm.cpp#L622)
+调试时可用 `debug/output` 看样本接受、连接器替换和输出类别日志，用 `debug/visuals` 区分几何路径与平滑输出。 `visuals/visualize_all_samples` 显示成功采样点，`visuals/show_indices` 显示的是类别 ID，`visuals/visualize_homology` 请求所选比较器的可视化。 [可视化入口](../src/global_guidance.cpp#L850) · [PRM 可视化](../src/prm.cpp#L622)

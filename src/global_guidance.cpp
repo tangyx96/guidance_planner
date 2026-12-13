@@ -163,22 +163,37 @@ namespace GuidancePlanner
     LoadReferencePath(spline_start, reference_path, road_width / 2., road_width / 2.);
   }
 
-  /// 生成参考线终端网格并切换采样器。要求本轮尚未设置目标、横向网格为奇数且纵向步长大于 0.05。
-  /// 沿参考线取纵向点，按切向旋转得到法向并施加左右宽度偏移。首行只放横向中心索引。
-  /// 纵向离末行一格增加 2 分，横向离中心索引一格增加 1 分。目标的时间由 PRM 统一设置为 N。
+  /**
+   * @brief 以参考线为基准生成多个候选终点，并把 PRM 采样切换到该参考线的走廊。
+   * @param spline_start 起始位置在参考样条上的参数 s，通常是当前机器人位置投影到参考线后对应的距离参数。
+   * @param reference_path 用于获取平面位置、切向和航向的二维样条，也会交给采样器使用。
+   * @param road_width_left 参考线左侧的宽度，单位为米。
+   * @param road_width_right 参考线右侧的宽度，单位为米。
+   *
+   * 设 L 为纵向行数、V 为横向列数。在未来预测时长 N*DT 内按参考速度前进，
+   * 得到末行参数 s_best = spline_start + N*DT*reference_velocity_。
+   * 在首末行之间均分 L-1 段。首行只取横向中列，其余每行取 V 列，共生成 1+(L-1)*V 个候选。
+   * 每个候选只记录目标状态和代价。PRM::LoadData 随后统一在 k=N 投影和检查这些目标。
+   *
+   * 调用此函数会替换 goals_、设置 goals_set_ 并更新 orientation_。start_ 和 start_velocity_ 由 SetStart 提供。
+   * @pre 本轮尚未调用 SetGoals 或 LoadReferencePath。纵向行数至少为 2，横向列数为正奇数，纵向间距大于 0.05。
+   * @pre reference_path 非空，且调用方为所查询的区间提供有效的参考线位置和切向。
+   */
   void GlobalGuidance::LoadReferencePath(double spline_start, std::shared_ptr<RosTools::Spline2D> reference_path,
                                          double road_width_left, double road_width_right)
   {
-    // 在参考线从 spline_start 到 spline_start + N*DT*reference_velocity_ 的区间建立目标网格。
-    // 纵向离末行每远一格加 2 分，横向偏离中心索引每格加 1 分；首行仅保留中心索引。
     PRM_LOG("Global Guidance: Loading Reference Path and Setting Goal Locations");
 
-    ROSTOOLS_ASSERT(!goals_set_, "Please set the goals via SetGoals or LoadReferencePath, but not both!"); // Goals should be set either by SetGoals or by LoadReferencePath, not both!
+    // 同一轮只能从显式目标和参考线网格中选一种来源。Update 开始时会清除目标设置标记。
+    ROSTOOLS_ASSERT(!goals_set_, "Please set the goals via SetGoals or LoadReferencePath, but not both!");
     goals_set_ = true;
 
+    // 用参考线在 spline_start 处的切向角更新规划朝向。它会影响启用后的前向连接检查。
+    // SetStart 已经算出的平面初速向量在此处保持原值。
     orientation_ = reference_path->getPathAngle(spline_start);
 
-    // DEFINE THE GOALS FOR THE GUIDANCE PLANNER
+    // grid_long 决定纵向截面的数量，grid_vert 决定每个完整截面上的横向列数。
+    // 奇数列让索引可写作 j=-floor(V/2), ..., 0, ..., floor(V/2)，其中 j=0 是走廊中列。
     int grid_long = config_->longitudinal_goals_;
     int grid_vert = config_->vertical_goals_;
 
@@ -186,48 +201,61 @@ namespace GuidancePlanner
     ROSTOOLS_ASSERT(grid_long >= 2, "There should be at least three longitudinal goals (start, end)");
     int vert_start = std::floor((double)grid_vert / 2.);
 
+    // 以 N*DT 秒为预测窗，用参考速度估计期望推进量。所有行都包含在 [s_start,s_best] 内。
+    // s_step 为相邻目标行的纵向参数间距。检查间距可以排除参考速度过低或行数过密的配置。
     double s_start = spline_start;
     double s_best = s_start + Config::DT * (double)Config::N * config_->reference_velocity_;
     double s_range = s_best - s_start;
     double s_step = s_range / (grid_long - 1);
     ROSTOOLS_ASSERT(s_step > 0.05, "Goals should have some spacing between them (Config::reference_velocity_ should not be zero)");
 
+    // 目标坐标使用左法向为正。负边界位于 -road_width_right，正边界位于 road_width_left。
+    // -offset = (road_width_left-road_width_right)/2 是走廊的横向中点，等宽时为零。
+    // V>1 时用 V-1 个等长间隔铺满整个截面。V=1 时唯一候选就落在走廊中点。
+    // 例如左宽 3 米、右宽 1 米、V=3 时，j=-1、0、1 对应 -1、1、3 米的法向偏移。
     double width = road_width_left + road_width_right;
     double offset = -road_width_left + width / 2.;
     double v_step = grid_vert > 1 ? width / ((double)(grid_vert - 1)) : 0.;
 
     // Eigen::Vector2d orth = reference_path->getOrthogonal(s_start).normalized();
-    double current_v_offset = 0.; // orth.transpose() * (reference_path->getPoint(s_start) - start_); // Moves the goals with the offset of the robot
+    // 当前把额外横向平移设为零。原注释里的投影表达式可按机器人相对参考线的偏移移动整组目标。
+    double current_v_offset = 0.; // orth.transpose() * (reference_path->getPoint(s_start) - start_);
 
     goals_.clear();
     // goal_costs_.clear(); // Better goals have a lower score
     for (int i = 0; i < grid_long; i++)
     {
-      // Compute the distance at which our goal is longitudinally
+      // 第 i 行取 s_start+i*s_step。首行位于 s_start，末行位于期望推进后的 s_best。
       double s = grid_long > 1 ? s_start + (double)i * s_step : s_best;
 
-      // Compute its cost (integer * 2), minimum at desired velocity
+      // 代价按网格索引计分。末行纵向代价为零，向起点每退一行增加 2 分。
+      // 靠近起点的行提供较短推进距离的候选，可在末行目标难以到达时参加后续搜索。
       double long_cost = std::abs((grid_long - 1) - i) * 2.;
 
-      // Compute the normal vector to the reference path
+      // 用 P(s) 作为该行的参考线位置。先计算单位切向 (tx,ty)，再逆时针旋转 90° 得到左法向 (-ty,tx)。
+      // angle 保存参考线切向航向，供包含航向分量的目标状态使用。
       Eigen::Vector2d line_point = reference_path->getPoint(s);
       Eigen::Vector2d normal = reference_path->getVelocity(s).normalized();
       double angle = reference_path->getPathAngle(s);
 
       normal = Eigen::Vector2d(-normal(1), normal(0));
 
-      // Place goals orthogonally to the path
+      // 各列沿当行左法向排布。首行只保留 j=0，左右不等宽时它位于走廊中点，通常偏离参考线。
       for (int j = -vert_start; j < -vert_start + grid_vert; j++)
       {
         if (i == 0 && j != 0)
-          continue; // Only the first goal should be in the center
+          continue;
 
-        double lat_cost = std::abs(j) * 1.; // Higher cost, the further away from the center line
+        // 每离开中列一格增加 1 分。总代价为 2*(L-1-i)+abs(j)，因此末行中列代价为零。
+        double lat_cost = std::abs(j) * 1.;
         double cost = long_cost + lat_cost;
 
+        // 把标量偏移映射回全局坐标。参考线弯曲时，各行的法向会随 s 改变。
         Eigen::Vector2d res = line_point + normal * (current_v_offset - offset + ((double)j) * v_step);
         SpaceTimePoint::TVector result;
 
+        // 常用二维状态只保存 (x,y)。三状态配置额外保存该位置对应的参考线切向航向。
+        // 每个目标在 Update 时统一放到预测末步 k=N，纵向行索引 i 不参与分配时间。
         result(0) = res(0);
         result(1) = res(1);
         if (SpaceTimePoint::numStates() == 3)
@@ -237,6 +265,8 @@ namespace GuidancePlanner
       }
     }
 
+    // 目标已经离散铺好。这里把同一参考线、纵向区间和宽度传给采样器，使中间图节点从连续走廊抽样。
+    // 采样在随后 PRM::Update 中执行，与目标点的离散行列索引独立。
     prm_.SampleAlongReferencePath(reference_path, s_start, s_best, road_width_left, road_width_right);
   }
 
