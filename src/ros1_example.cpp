@@ -18,6 +18,8 @@ std::string obstacle_source = "Random";
 // std::string obstacle_source = "Manual";
 
 /** @brief Define obstacles manually */
+/// 重建示例的手工动态障碍场景。第一项用初始位置和匀速构造，第二项显式填出 N+1 个位置。
+/// 两项均将下标 0 作为当前中心，使用示例指定的固定半径。
 void ManualObstacles(std::vector<GuidancePlanner::Obstacle> &obstacles)
 {
     obstacles.clear();
@@ -40,6 +42,8 @@ void ManualObstacles(std::vector<GuidancePlanner::Obstacle> &obstacles)
     obstacles.emplace_back(1, positions, 0.5);
 }
 
+/// 随机生成四个起点和运动方向，将归一化方向作为匀速速度构造整段预测。
+/// 同时发布人物朝向模型和 (x,y,t) 预测线标记，方便对照规划输出。
 void RandomizeObstacles(std::vector<GuidancePlanner::Obstacle> &obstacles)
 {
     auto &publisher = VISUALS.getPublisher("people");
@@ -77,6 +81,9 @@ void RandomizeObstacles(std::vector<GuidancePlanner::Obstacle> &obstacles)
     publisher.publish();
 }
 
+/// 初始化 ROS1、可视化与计时，配置固定起点、静态半空间以及参考线目标或显式目标。
+/// 循环装载一组障碍并规划，成功时读取首条结果并打印时间样点。
+/// 内层循环处理回调和 RViz 显示，连续重规划开关打开时返回外层。退出时结束性能记录。
 int main(int argc, char **argv)
 {
 

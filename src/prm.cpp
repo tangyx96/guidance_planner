@@ -19,12 +19,17 @@
 namespace GuidancePlanner
 {
 
+  /// 通过智能指针成员释放图、比较器、采样器和环境。由外部持有的 Config 指针只用于访问配置。
   PRM::~PRM() {}
 
+  /// 构造 PRM 对象。资源及采样方法在显式调用 Init 时建立，因此运行前需完成初始化。
   PRM::PRM() {}
 
+  /// 保存配置引用并分配图、普通环境和采样器。三状态点采用含航向的采样方法。
+  /// 按配置实例化 UVD、Winding、None 或默认 Homology。绕行阈值和常速度预测分别传给其对应实现。
   void PRM::Init(Config *config)
   {
+    // 建图、完整路径去重和跨帧匹配共用这个比较器。None 对任意两条路径都返回不等价。
     config_ = config;
 
     graph_.reset(new Graph(config));
@@ -68,9 +73,12 @@ namespace GuidancePlanner
     done_ = false;
   }
 
+  /// 拷贝障碍数据和机器人初始速度、航向，在 k=0 投影起点。
+  /// 在 k=N 逐个投影和复查目标，保留无碰撞项及原始代价，按代价升序排列后更新均匀采样范围。
   void PRM::LoadData(const std::vector<Obstacle> &obstacles, const std::vector<Halfspace> &static_obstacles, const Eigen::Vector2d &start, const double orientation,
                      const Eigen::Vector2d &velocity, const std::vector<Goal> &goals)
   {
+    // 图的起点固定在 k=0，所有目标固定在 k=N。投影只调整位置，目标仍保留调用方给出的 cost。
     {
       PROFILE_SCOPE("Initializing Obstacles in Environment");
       PRM_LOG("Loading data into PRM...")
@@ -122,7 +130,7 @@ namespace GuidancePlanner
       }
     }
 
-    // Sort the costs to have the best goals initially
+    // 仅按目标自身代价升序，供可见目标扫描优先尝试。完整路径长度此时尚未生成。
     std::sort(goals_.begin(), goals_.end(), [&](const Goal goal_a, const Goal goal_b)
               { return goal_a.cost < goal_b.cost; });
 
@@ -131,6 +139,8 @@ namespace GuidancePlanner
     sampler_->SetRange(Eigen::Vector2d(start_(0), start_(1)), goals_);
   }
 
+  /// 将参考样条、纵向参数区间和左右宽度交给 Sampler，后续 DrawSample 从这个走廊生成点。
+  /// 目标集合仍由 LoadData 提供，走廊参数与目标节点分开保存。
   void PRM::SampleAlongReferencePath(std::shared_ptr<RosTools::Spline2D> reference_path,
                                      double cur_s, double max_s,
                                      double road_width_left, double road_width_right)
@@ -138,8 +148,13 @@ namespace GuidancePlanner
     sampler_->SampleAlongReferencePath(reference_path, cur_s, max_s, road_width_left, road_width_right); // This enables sampling from the path
   }
 
+  /// 清空本轮缓存与旧图，初始化起终点并批量采样。之后按样本序号逐个插点，检查有效性和剩余时间。
+  /// 零 guard 且看不到目标时尝试加 guard。两个 guard 或一个 guard 加一个可用目标时尝试桥接和局部去重。
+  /// 返回 PRM 所有的本轮图引用，其节点地址只在图未清空时有效。
   Graph &PRM::Update()
   {
+    // 图、样本和拓扑缓存每帧重建。上一帧可复用的点由 previous_nodes_ 按值保存。
+    // 计时覆盖新一帧的采样，但只有串行插点循环会检查截止时间，批量采样不会被提前中断。
     PROFILE_SCOPE("PRM::Update");
     PRM_LOG("PRM::Update")
     done_ = false;
@@ -202,12 +217,14 @@ namespace GuidancePlanner
         PRM_LOG(visible_guards.size() << " guards and no goals visible");
       }
 
-      // CREATE A GUARD: If we see no goals and no guards
+      // 只接受三种可见性组合：(0 guard, 无 goal) 新建 guard；
+      // (2 guard, 无 goal) 尝试连接两个 guard；(1 guard, 有 goal) 尝试连接该 guard 和一个目标。
+      // 其他组合直接跳过。目标按当前 goal_nodes_ 顺序扫描，候选可见还需要通过局部路径检查。
       if (!goal_visible && visible_guards.size() == 0)
       {
         AddGuard(i, sample.point);
         continue;
-      } // CREATE A CONNECTOR: If we found one guard and at least one goal
+      }
       else if (visible_guards.size() == 2 && !goal_visible)
       {
         AddSample(i, sample.point, visible_guards, sample_is_from_previous_iteration);
@@ -236,7 +253,8 @@ namespace GuidancePlanner
 
         AddSample(i, sample.point, visible_guards, sample_is_from_previous_iteration); // single threaded
 
-        // Swap goals if there are equal cost goals, to make the graph more robust
+        // 仅交换相邻的同成本目标指针，让后续样本有机会先尝试另一个目标。
+        // 这一步发生在 AddSample 返回后，交换与连接器是否最终入图无关。
         if (valid_goal_index == graph_->goal_nodes_.size() - 1)
           continue;
 
@@ -256,9 +274,11 @@ namespace GuidancePlanner
     return *graph_;
   }
 
-  // IsGoalValid
+  /// 用候选连接器在 guard 与 goal 之间构造三节点路径，并应用当前局部边及加速度约束。
+  /// 合法时返回原 goal 指针供调用方提交，非法时返回 nullptr 以便继续试目标。
   Node *PRM::CheckGoalConnection(Node &new_node, Node *guard, Node *goal) const
   {
+    // goal 对样本可见只是入选的前提。这里进一步检查 guard—样本—goal 的两条边和三点加速度。
     GeometricPath new_path({guard, &new_node, goal}); // Construct the path for this goal
 
     if (new_path.isValid(config_, start_velocity_, orientation_))
@@ -267,8 +287,12 @@ namespace GuidancePlanner
     return nullptr;
   }
 
+  /// 并行生成 n_samples_ 个样本槽位，先抽样，再将前部槽位覆盖为上一轮可复用点。
+  /// 点碰撞后尝试投影。复查失败就标记当前槽位无效，复用且有效时回写投影后的点供后续构图。
   void PRM::SampleNewPoints()
   {
+    // 前 previous_nodes_.size() 个槽位优先复用旧点。每个槽位仍先调用 DrawSample，
+    // 复用时再覆盖生成的位置；碰撞投影成功后也回写旧点，使后续构造使用同一位置。
 // First sample all the points in parallel
 #pragma omp parallel for num_threads(8)
     for (int i = 0; i < config_->n_samples_; i++)
@@ -298,8 +322,13 @@ namespace GuidancePlanner
     }
   }
 
+  /// 用临时节点检查局部路径，随后将样本转成待插入的连接器。输入的 guards 含两个已可见端点。
+  /// 仅与公共邻接连接器构成的路径逐条比较拓扑。首次等价时按 FirstPathIsBetter 决定替换或保留。
+  /// 未命中等价邻居时新增双向邻接。同类项目的比较在第一个命中处结束。
   void PRM::AddSample(int i, SpaceTimePoint &sample, const std::vector<Node *> guards, bool sample_is_from_previous_iteration)
   {
+    // 先验证端点—连接器—端点的临时路径，通过后才进行局部拓扑比较。
+    // 两端可由两个 guard 或一个 guard 加一个 goal 构成，连接的实际顺序由时间索引决定。
     PRM_LOG("Guards: " << *guards[0] << " and " << *guards[1]);
 
     // if (!ConnectionIsValid(guards[0], guards[1], sample)) // Check if the proposed connection is valid
@@ -317,7 +346,8 @@ namespace GuidancePlanner
     new_node.type_ = NodeType::CONNECTOR;
 
     std::vector<Node *> shared_neighbours;
-    shared_neighbours = graph_->GetSharedNeighbours(guards); // Get all nodes with the same neighbours. The goal guards count as one.
+    // 只比较两个端点已经共享的连接器。两个同成本或不同成本的 goal 仍然是独立图节点。
+    shared_neighbours = graph_->GetSharedNeighbours(guards);
     PRM_LOG("Found " << shared_neighbours.size() << " shared neighbours");
 
     GeometricPath new_path, other_path;
@@ -332,6 +362,8 @@ namespace GuidancePlanner
 
       if (AreHomotopicEquivalent(new_path, other_path))
       {
+        // 命中第一个等价邻居就停止。新路径胜出时改写两端的邻接入口，否则丢弃本次样本。
+        // 比较依据见 FirstPathIsBetter，日志中的 faster 和长度差只用于显示。
         PRM_LOG("Segment of the new connector is homotopically equivalent to that of " << *neighbour);
         path_is_distinct = false;
 
@@ -347,7 +379,7 @@ namespace GuidancePlanner
           PRM_LOG("Old path was shorter");
         }
 
-        break; // We found an equivalent path - ignore other neighbours
+        break; // 命中后结束局部比较，完整路径筛选会在 DFS 之后执行。
       }
     }
 
@@ -355,8 +387,11 @@ namespace GuidancePlanner
       AddNewConnector(new_node, guards);
   }
 
+  /// 遍历整个图中未被替换且 ID 非负的节点，建立下一轮使用的 previous_nodes_。
+  /// 对连接器在已保留完整路径中查找第一条包含它的路径，传给 PropagateNode 用作重采样依据。
   void PRM::PropagateGraph(const std::vector<GeometricPath> &paths)
   {
+    // 遍历整个图，保留未替换且 ID 非负的节点。筛选后的完整路径只用于查找连接器的重采样轨迹。
     previous_nodes_.clear();
     for (auto &node : graph_->nodes_)
     {
@@ -381,8 +416,12 @@ namespace GuidancePlanner
     do_not_propagate_nodes_ = false;
   }
 
+  /// 按值保存单个节点。启用动态传播时将时间索引减去 CONTROL_DT/DT，对落到 k<1 的点作类型相关处理。
+  /// 有归属路径的连接器沿路径求新位置，过期 guard 从保存列表移除，无归属路径的连接器保留时间平移结果。
   void PRM::PropagateNode(const Node &node, const GeometricPath *path)
   {
+    // 先复制节点，再根据开关决定是否平移时间窗。关掉动态传播仍会复用节点的原位置与时间。
+    // 滑到 k<1 的 guard 被移除；有路径的 connector 重采样，无路径的 connector 保留平移后的值。
     previous_nodes_.push_back(node); // Copy the given node to save it (by value, because the graph will be reset)
 
     if (!config_->dynamically_propagate_nodes_) // Setting must be enabled in general
@@ -408,7 +447,7 @@ namespace GuidancePlanner
         int first_node_id = 2; // Cannot be the start, cannot be the first connector
         auto *next_node = path->GetConnections()[0]->getEnd();
 
-        // Sample halfway up to the next node (0.5(T2 + T1) / (T_end - T_start)) \in [0, 1]
+        // 这里用时间量构造归一化参数，GeometricPath::operator() 实际按平面弧长比例求值。
         propagated_node.point_ = (*path)((0.5 * (next_node->point_.Time() + node.point_.Time())) /
                                          (path->EndTimeIndex() - path->StartTimeIndex()));
       }
@@ -420,6 +459,8 @@ namespace GuidancePlanner
     }
   }
 
+  /// 从当前图按下标读取目标节点，返回样本与该目标在 Environment 中的时空直线可见性。
+  /// 下标须有效，速度和加速度门槛随后由 CheckGoalConnection 检查。
   bool PRM::IsGoalVisible(SpaceTimePoint sample, int goal_index) const
   {
     Node *goal_node = graph_->goal_nodes_[goal_index];
@@ -440,8 +481,11 @@ namespace GuidancePlanner
   //   return SpaceTimePoint(point(0), point(1), random_generator_.Int(Config::N - 2) + 1);
   // }
 
+  /// 扫描图中类型为 GUARD 的节点，并将与 sample 时空连线畅通的节点指针追加到输出向量。
+  /// 起始点也参与检查，调用方负责准备向量并另外检查目标可见性。
   void PRM::FindVisibleGuards(SpaceTimePoint sample, std::vector<Node *> &visible_guards)
   {
+    // 起点也属于 GUARD。GOAL 由 IsGoalVisible 单独扫描，CONNECTOR 不参与可见 guard 计数。
     for (Node &node : graph_->nodes_)
     {
       if (node.type_ == NodeType::GUARD)
@@ -452,8 +496,11 @@ namespace GuidancePlanner
     }
   }
 
+  /// 复制候选入图并连接两个端点，然后分别更新两端的邻接入口。
+  /// Node::ReplaceNeighbour 按旧连接器 ID 查找并标记 replaced_，旧节点仍活到本轮图清空。
   void PRM::ReplaceConnector(Node &new_node, Node *neighbour, const std::vector<Node *> &visible_guards)
   {
+    // 从两个公共端点进入旧连接器的引用都会被改写。旧节点留在图的 list 中并标记 replaced_。
     // Add the new node to the graph (note that we are keeping the old one around, but setting its "replaced" flag to true)
     Node *new_node_ptr = graph_->AddNode(new_node);
 
@@ -466,8 +513,11 @@ namespace GuidancePlanner
     visible_guards[1]->ReplaceNeighbour(neighbour, new_node_ptr);
   }
 
+  /// 将新候选复制进图，用两个端点设置连接器的邻接表，同时把连接器追加到两端的邻接表。
+  /// 边以双向节点引用保存，搜索时再依据时间限制遍历方向。
   void PRM::AddNewConnector(Node &new_node, const std::vector<Node *> &visible_guards)
   {
+    // 两端与连接器互存指针。搜索时再按时间索引限制遍历方向。
     Node *new_node_ptr = graph_->AddNode(new_node); // We add the new node
 
     // Set its neighbours
@@ -479,8 +529,10 @@ namespace GuidancePlanner
     visible_guards[1]->neighbours_.push_back(new_node_ptr);
   }
 
+  /// 用样本编号和时空位置构造无邻居的 guard。以 0.1 的附加点碰撞裕量复查，通过才写入图。
   void PRM::AddGuard(int i, SpaceTimePoint &sample)
   {
+    // guard 比初次采样检查多一道绝对距离裕量，动态障碍碰撞半径为 radius + 0.1。
     Node new_guard(i, sample, NodeType::GUARD); // Define the new node
 
     /* There is space here to check if this guard has some favourable properties */
@@ -491,8 +543,11 @@ namespace GuidancePlanner
     graph_->AddNode(new_guard); // Add the new guard
   }
 
+  /// 使用同一个本轮环境和配置选中的比较器判定两条路径是否等价。
+  /// 返回比较器的布尔结果，并通过 homotopy_comparison 计时器累计比较成本。
   bool PRM::AreHomotopicEquivalent(const GeometricPath &a, const GeometricPath &b)
   {
+    // 三个阶段统一经过此入口。比较使用本帧 Environment，计时器记录比较器调用耗时。
     BENCHMARKERS.getBenchmarker("homotopy_comparison").start();
     bool homology_result = topology_comparison_->AreEquivalent(a, b, *environment_);
     BENCHMARKERS.getBenchmarker("homotopy_comparison").stop();
@@ -500,8 +555,11 @@ namespace GuidancePlanner
     return homology_result;
   }
 
+  /// 将比较器按 Homology 实例使用并返回两条路径的连续 H 差异代价。
+  /// 该入口的前提是 PRM 已初始化为 Homology。输出路径的几何数据通过参数传入。
   double PRM::GetHomotopicCost(const GeometricPath &a, const GeometricPath &b)
   {
+    // 该接口直接调用 Homology 的连续差异代价，要求当前比较器实例为 Homology。
     // debug_benchmarker_->start();
     double homology_cost = reinterpret_cast<Homology *>(topology_comparison_.get())->GetCost(a, b, *environment_);
     // debug_benchmarker_->stop();
@@ -509,6 +567,8 @@ namespace GuidancePlanner
     return homology_cost;
   }
 
+  /// 兼容接口，直接返回当前比较器的 LeftPassingVector。
+  /// 实际含义及长度由比较器实现决定，Homology 当前返回与动态障碍数量相同的全 false 向量。
   std::vector<bool> PRM::PassesRight(const GeometricPath &path)
   {
     // debug_benchmarker_->start();
@@ -518,13 +578,19 @@ namespace GuidancePlanner
     return h;
   }
 
+  /// 把几何路径与当前环境传给比较器的 LeftPassingVector，并原样返回结果。
+  /// 基类缺省为空向量，当前 Homology 实现提供同障碍数量的占位结果。
   std::vector<bool> PRM::GetLeftPassingVector(const GeometricPath &path)
   {
     return topology_comparison_->LeftPassingVector(path, *environment_);
   }
 
+  /// 用于两个已判等价的局部连接。若两末点均为 GOAL 且代价不同，选择目标代价较小者。
+  /// 其他情况比较 Length3D 除以端点平面距离再减一，只有第一条的值严格更小才返回 true。
   bool PRM::FirstPathIsBetter(const GeometricPath &first_path, const GeometricPath &second_path)
   {
+    // 两条路径都以 goal 结束且成本有差异时，低成本优先。其余情况取更小的
+    // Length3D / 首末平面直线距离 - 1。严格小于才替换，分数相同保留旧连接器。
     double goal_1_cost, goal_2_cost;
     if (first_path.GetEnd()->type_ == NodeType::GOAL && second_path.GetEnd()->type_ == NodeType::GOAL)
     {
@@ -539,6 +605,8 @@ namespace GuidancePlanner
     return first_path.RelativeSmoothness() < second_path.RelativeSmoothness();
   }
 
+  /// 将 PRM 标成未完成、递增参数中的种子，调用 Sampler::Reset 重设随机序列，并清除可复用节点。
+  /// 后续 Update 会重新初始化图和拓扑缓存。
   void PRM::Reset()
   {
     PRM_LOG("Reset()");
@@ -550,6 +618,7 @@ namespace GuidancePlanner
     previous_nodes_.clear(); // Forget nodes
   }
 
+  /// 先发布可视化图，再由 Sampler 按设置发布样本。visualize_homology_ 启用时委托比较器绘制其调试图层。
   void PRM::Visualize()
   {
     VisualizeGraph();
@@ -560,6 +629,8 @@ namespace GuidancePlanner
       topology_comparison_->Visualize(*environment_);
   }
 
+  /// 将起终点、guard 和在用连接器映射到 (x,y,t)，按节点类型和类别索引生成点、边及文字标记。
+  /// 边从 guard 或 goal 的邻接表绘制，跳过已替换连接器，最后分别发布图、起终点和段编号。
   void PRM::VisualizeGraph()
   {
     // NODES IN THE GRAPH - COLORED BY PATH / TYPE
@@ -638,6 +709,7 @@ namespace GuidancePlanner
     segments_visuals.publish();
   }
 
+  /// 将本轮 homotopy_comparison 计时器累计的比较耗时写入 DataSaver，用于分析建图与筛选开销。
   void PRM::saveData(RosTools::DataSaver &data_saver)
   {
     data_saver.AddData("homotopy_comparison_runtime", BENCHMARKERS.getBenchmarker("homotopy_comparison").getTotalDuration());

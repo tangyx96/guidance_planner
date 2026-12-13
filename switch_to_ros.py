@@ -6,6 +6,8 @@ import shutil
 skip_packages = ["mpc-planner-solver-generator", "docs"]
 
 
+# 按目录和版本后缀构造 CMakeLists 和 package.xml 路径，并提示缺失的文件。
+# 返回一对值，分别为两个候选是否都存在，以及按构建文件、包清单排序的路径列表。
 def get_files(folder, ros_version: str):
     cmake_file = Path(os.path.join(folder, f"CMakeLists{ros_version}.txt"))
     package_file = Path(os.path.join(folder, f"package{ros_version}.xml"))
@@ -22,6 +24,7 @@ def get_files(folder, ros_version: str):
     return exists, [cmake_file, package_file]
 
 
+# 读取指定 CMake 文件内容，用 catkin_package 或 ament_cmake 特征识别 ROS1 或 ROS2。两个特征都未匹配时抛出 IOError。
 def get_ros_mode(file_name) -> int:
     # Check if it is in ROS1 or ROS2 mode currently
     print(file_name)
@@ -35,6 +38,8 @@ def get_ros_mode(file_name) -> int:
             raise IOError(f"{file_name} is not in ROS1 or ROS2 mode")
 
 
+# 读取唯一的 ROS 版本参数，比较当前生效的构建文件。模式不同才把原生效文件归档到相应版本后缀，再复制目标模板到生效路径。
+# 这个脚本会改动所在目录的构建文件和包清单，因此通过检查模式决定是否做切换。
 def main():
     # Check if the correct number of command line arguments is provided
     if len(sys.argv) != 2:

@@ -13,6 +13,8 @@
 
 using namespace GuidancePlanner;
 
+/// 处理服务示例注册的 GSL 错误回调，输出原因和源位置，刷新标准流后抛出 IntegrationException。
+/// 请求回调可捕获该异常并把规划失败写入响应。
 void IntegrationExceptionHandler(const char *reason, const char *file, int line, int err)
 {
     gsl_stream_printf("ERROR", file, line, reason);
@@ -33,6 +35,8 @@ private:
     GuidancePlanner::Config *config;
 
 public:
+    /// 创建 guidance_server 命名空间的 ROS1 NodeHandle，注册 /get_guidances_Hcost 服务并保存规划器配置指针。
+    /// 建立服务后设置本文件提供的 GSL 错误处理器。
     GuidanceServer()
     {
         this->nh = ros::NodeHandle("guidance_server");
@@ -41,6 +45,9 @@ public:
         gsl_set_error_handler(&IntegrationExceptionHandler);
     }
 
+    /// 从请求的起点、目标及障碍数组重置并运行规划器，为各目标统一使用代价 1。
+    /// 障碍坐标缺项时复用前一个有效点，开头缺项则用后续首个有效点回填，输入需含有效配对坐标。
+    /// 成功时按 DT 对每条样条采样并填充轨迹与绕行字段。规划成功状态写入 res.success，积分异常分支也返回已处理的服务响应。
     bool guidances_callback(guidance_planner::guidances::Request &req, guidance_planner::guidances::Response &res)
     {
         try
@@ -150,6 +157,9 @@ public:
         }
     }
 
+    /// 从请求载入起终点、动态障碍预测与静态半空间后运行独立规划，并按下标把 truth 位置序列转为参考时空路径。
+    /// 对各输出按 DT 抽取位置，计算它们对参考路径的连续 Homology 差异，并填充响应的轨迹、代价与绕行字段。
+    /// 请求需提供匹配长度的坐标数组及有效障碍位置。积分异常以 res.success=false 回报。
     bool guidances_Hcost_callback(guidance_planner::guidances_Hcost::Request &req, guidance_planner::guidances_Hcost::Response &res)
     {
         try
@@ -268,6 +278,7 @@ public:
     }
 };
 
+/// 初始化 ROS1 后构造服务对象并处理请求。若捕获 ROS 异常，记录消息并以状态 1 退出。退出回调循环后返回 0。
 int main(int argc, char **argv)
 {
     try

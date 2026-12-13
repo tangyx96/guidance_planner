@@ -10,6 +10,8 @@
 
 using namespace GuidancePlanner;
 
+/// 由保留的几何路径构造输出样条。先按时间取控制点，再用传入的当前速度建立时间样条。
+/// 初始化惩罚缓存，并从时间样条估计累计弧长，建立配套的二维距离参数化路径。
 CubicSpline3D::CubicSpline3D(const GeometricPath &path, Config *config, const Eigen::Vector2d &current_velocity)
     : config_(config), current_velocity_(current_velocity)
 {
@@ -28,6 +30,8 @@ CubicSpline3D::CubicSpline3D(const GeometricPath &path, Config *config, const Ei
   PRM_LOG("CubicSpline created");
 }
 
+/// 按起点、内部点、终点的顺序提取 x、y 和秒时间序列，并分别构建两条三次样条。
+/// 初始一阶导数取当前速度分量，末端二阶导数取零，结果写入可对外读取的 trajectory_spline_。
 void CubicSpline3D::defineSplineFromControlpoints()
 {
   x_ = tk::spline();
@@ -50,8 +54,12 @@ void CubicSpline3D::defineSplineFromControlpoints()
   trajectory_spline_ = std::make_shared<RosTools::Spline2D>(x_, y_, t_padded_);
 }
 
+/// 从路径首末点设置固定端点。为 num_points_-2 个内部控制点在 [0,N] 内选等距时间索引。
+/// 逐个用二分法沿弧长比例求满足时间索引的时空点，缩窄后续搜索区间，并保存转换后的初始控制点和时间间隔。
 void CubicSpline3D::ConvertToTrajectory(const GeometricPath &path)
 {
+  // 在 [0,N] 等间距选取目标时间索引，再沿几何路径的弧长比例参数二分查找相应位置。
+  // 当前 SpaceTimePoint 类型为 (x,y,k)，因此查找使用 path(s)(2)。
 
   // Initialize control points from [1 - N-1]
   control_points_ = ControlPoints(config_->num_points_ - 2); // First point is the start / last the end // Config::N - 1);
@@ -73,7 +81,7 @@ void CubicSpline3D::ConvertToTrajectory(const GeometricPath &path)
   {
     double k = sampled_k[k_idx];
 
-    // A bisection finds the point where the 3rd coordinate of this spline is equal to "k".
+    // 二分回调计算当前路径点的时间索引与目标 k 的有符号偏差，求根时得到所需点。
     double s_cur = RosTools::Bisection(
         last_s, 1., [&](double s)
         { return path(s)(2) - k; },
@@ -96,6 +104,8 @@ void CubicSpline3D::ConvertToTrajectory(const GeometricPath &path)
   PRM_LOG("Converted Path into Trajectory");
 }
 
+/// 记录上一速度并设置起点 padding，时间由控制点容器转换为秒。
+/// 容器断言起点槽尚未填充，函数本身不重新拟合样条。
 void CubicSpline3D::PadStart(const SpaceTimePoint &start_padding, const Eigen::Vector2d &previous_velocity)
 {
   PRM_LOG("Adding padding at the start of the BSpline");
@@ -105,8 +115,13 @@ void CubicSpline3D::PadStart(const SpaceTimePoint &start_padding, const Eigen::V
   control_points_.PadStart(start_padding);
 }
 
+/// 以内部控制点为变量，组装贴近初始几何、平滑、附近动态障碍斥力和参考速度跟踪的二次代价。
+/// 解无约束系统后改写内部点，保留首末点。启用投影时再逐点推出动态圆盘。
+/// 最后重建时间样条和距离样条。优化前已完成几何路径去重，优化结果不再调用比较器。
 void CubicSpline3D::Optimize(const std::vector<Obstacle> &obstacles)
 {
+  // 在保留的几何路径上调整内部控制点。目标包含贴近原路径、平滑、动态障碍斥力和速度跟踪。
+  // 这里求解无约束二次代价，投影开关只对离散控制点生效。优化结果不参与本帧拓扑去重。
   PRM_LOG("BSpline::Optimize()");
 
   // Compute the velocity control points
@@ -321,6 +336,9 @@ void CubicSpline3D::Optimize(const std::vector<Obstacle> &obstacles)
   ComputePath();
 }
 
+/// 对相邻含端点控制点做位置差分，取方向并缩放到 Config::reference_velocity_。
+/// 以第二个含端点序列位置作累计基准，逐段加入速度与 delta_t_ 的乘积，返回 2×内部点数 的参考矩阵。
+/// Optimize 用它作为速度跟踪代价的目标。函数同时更新速度控制点成员。
 Eigen::MatrixXd CubicSpline3D::ComputeVelocitySplinePoints()
 {
   velocity_control_points_ = Eigen::MatrixXd(2, control_points_.size() - 1);
@@ -427,8 +445,11 @@ Eigen::MatrixXd CubicSpline3D::ComputeVelocitySplinePoints()
   /** @todo Consider smoothness optimization here */
 }
 
+/// 对每段时间样条均匀取 10 点，用折线累加得到每个控制点对应的距离参数。
+/// 用累计距离和原 x、y 控制点重新拟合二维样条，缓存供 GetPath 返回。
 void CubicSpline3D::ComputePath()
 {
+  // 对每个时间样条段采样估计累计弧长，再用弧长参数重建对外提供的平面路径样条。
 
   // Vector with distances
   std::vector<double> d_points;
@@ -501,10 +522,14 @@ void CubicSpline3D::ComputePath()
   PRM_LOG("Path Spline Computed");
 }
 
+/// 返回内部已构建的距离参数化平面样条的可修改引用。对象须已根据几何路径完成初始化。
 RosTools::Spline2D &CubicSpline3D::GetPath() { return *path_spline_; }
 
+/// 返回内部时间参数化样条的引用。参数以秒为单位，位置和导数分别表示平面位置和物理时间导数。
 RosTools::Spline2D &CubicSpline3D::GetTrajectory() const { return *trajectory_spline_; }
 
+/// 清空并重填可视化样点缓冲区。沿时间样条在零到参数长度之间等距取 20 点，逐项存成 (x,y,t)。
+/// 返回内部缓冲区引用，下一次调用会重新填充该容器。
 std::vector<Eigen::Vector3d> &CubicSpline3D::GetSamples()
 {
 
@@ -521,8 +546,11 @@ std::vector<Eigen::Vector3d> &CubicSpline3D::GetSamples()
   return sampled_points_;
 }
 
+/// 通过距离参数化样条返回平面路径长度。该指标供外部评分读取，默认几何路径排序早于样条拟合。
 double CubicSpline3D::WeightPathLength() { return path_spline_->length(); }
 
+/// 沿时间样条等距评估 100 个速度范数，返回它们与参考速度之差的平方均值。
+/// 分数反映参考速度跟踪误差，可被保留的启发式排序函数使用。
 double CubicSpline3D::WeightVelocity()
 {
   double result = 0.;
@@ -542,6 +570,7 @@ double CubicSpline3D::WeightVelocity()
 
   return result;
 }
+/// 首次访问时计算加速度分数，随后返回缓存的 acceleration_weight_。采样与折扣见 ComputeAccelerationWeights。
 double CubicSpline3D::WeightAcceleration()
 {
   if (!acceleration_weights_computed_)
@@ -550,6 +579,8 @@ double CubicSpline3D::WeightAcceleration()
   return acceleration_weight_;
 }
 
+/// 在时间样条上取 100 个等距加速度范数，第 i 项乘以 0.95^i，累加后除以样本数。
+/// 将结果写入成员并设置缓存标记，使越靠近起点的加速度具有更大权重。
 void CubicSpline3D::ComputeAccelerationWeights()
 {
 
@@ -565,6 +596,8 @@ void CubicSpline3D::ComputeAccelerationWeights()
   acceleration_weights_computed_ = true;
 }
 
+/// 将优化后内部点、原始内部点以及起点 padding 绘成不同颜色的时空标记，并在起点绘制速度箭头线。
+/// 时间坐标从控制点的秒时间读取，完成后发布 spline 图层。
 void CubicSpline3D::Visualize()
 {
   auto &visuals = VISUALS.getPublisher("guidance_planner/spline");
@@ -615,6 +648,8 @@ void CubicSpline3D::Visualize()
   visuals.publish();
 }
 
+/// 将内部控制点平面坐标写入下一可用列，将 k*DT 追加为对应时间，然后递增写入列。
+/// 调用方须先按预计内部点数分配矩阵，并按期望时间顺序添加。
 void ControlPoints::AddPoint(const SpaceTimePoint &point)
 {
   points_.col(cur_col) = point.Pos();
@@ -622,6 +657,7 @@ void ControlPoints::AddPoint(const SpaceTimePoint &point)
   cur_col++;
 }
 
+/// 保存作为边界的起点位置和 k*DT 秒时间。断言只设置一个起始 padding，内部可优化点列保持原样。
 void ControlPoints::PadStart(const SpaceTimePoint &start_padding)
 {
   ROSTOOLS_ASSERT(t_start_.size() == 0, "Only one start padding is supported");
@@ -630,6 +666,7 @@ void ControlPoints::PadStart(const SpaceTimePoint &start_padding)
   t_start_.push_back(start_padding.Time() * Config::DT);
 }
 
+/// 保存作为边界的末点位置和 k*DT 秒时间。断言只设置一个末端 padding，供完整控制点序列拼接。
 void ControlPoints::PadEnd(const SpaceTimePoint &end_padding)
 {
   ROSTOOLS_ASSERT(t_end_.size() == 0, "Only one end padding is supported");
@@ -638,6 +675,8 @@ void ControlPoints::PadEnd(const SpaceTimePoint &end_padding)
   t_end_.push_back(end_padding.Time() * Config::DT);
 }
 
+/// 构造用作占位的短直线路径样条。三个静态节点在第一次调用时根据 start 初始化，沿 x 略微错开。
+/// 每次用零初速度重新生成样条并在空障碍列表上优化。返回静态所有者中的引用，再次调用时对象会被替换。
 CubicSpline3D &CubicSpline3D::Empty(const SpaceTimePoint::TVector &start, Config *config)
 {
   // Get some points close to the start
@@ -667,6 +706,8 @@ CubicSpline3D &CubicSpline3D::Empty(const SpaceTimePoint::TVector &start, Config
   return *empty_trajectory;
 }
 
+/// 按 x、y 两个维度打印原始和当前内部控制点，并输出完整时间序列。
+/// 仅产生调试输出，可用于对照拟合前后的控制点变化。
 void CubicSpline3D::DebugPrintControlPoints()
 {
 

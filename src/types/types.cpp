@@ -5,18 +5,23 @@
 namespace GuidancePlanner
 {
 
+    /// 按给定容量初始化轨迹颜色池，调用 Reset 将所有色号设成可用。
     ColorManager::ColorManager(int size)
     {
         Reset(size);
     }
 
+    /// 用给定容量重建颜色占用数组，使所有色号在新一轮类别匹配时都可认领。
     void ColorManager::Reset(int size) { color_idxs = std::vector<bool>(size, false); }
 
+    /// 将指定颜色索引置为未占用，可被下一次认领重用。调用方须确保索引属于当前颜色池。
     void ColorManager::ReleaseColor(int idx)
     {
         color_idxs[idx] = false;
     }
 
+    /// 尝试占用一个指定色号，适用于继承旧拓扑类别时保留颜色。
+    /// 已占用时返回 false。尚可用时标记占用并返回 true。
     bool ColorManager::ClaimColor(int idx)
     {
         if (color_idxs[idx])
@@ -26,6 +31,7 @@ namespace GuidancePlanner
         return true;
     }
 
+    /// 从最小索引开始分配第一个空闲色号并标记占用。颜色池耗尽时抛出 runtime_error。
     int ColorManager::GetColor()
     {
         for (size_t i = 0; i < color_idxs.size(); i++)
@@ -40,6 +46,8 @@ namespace GuidancePlanner
         throw std::runtime_error("No colors available (too many trajectories!)");
     }
 
+    /// 按恒定速度构造动态障碍预测。第 0 项放 pos，此后每步增加 velocity*dt，共记录 N+1 个位置。
+    /// 所有时间步共用传入半径，并保留调用方指定的障碍 ID。
     Obstacle::Obstacle(int id, const Eigen::Vector2d &pos, const Eigen::Vector2d &velocity, double dt, int N, double radius)
         : id_(id), radius_(radius)
     {
@@ -51,6 +59,8 @@ namespace GuidancePlanner
         }
     }
 
+    /// 从显式中心位置序列构造动态障碍，按值保存序列、ID 和固定半径。
+    /// 当前构造器不检查预测长度，GlobalGuidance 装载时处理规划窗长度。
     Obstacle::Obstacle(int id, const std::vector<Eigen::Vector2d> &positions, double radius)
     {
         id_ = id;

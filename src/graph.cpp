@@ -12,6 +12,8 @@
 namespace GuidancePlanner
 {
 
+    /// 向当前图放入 k=0 的起点和 k=N 的单个目标，两者类型均为 GUARD，ID 为 -1、-2。
+    /// 重建 goal_nodes_ 并保存起点地址。调用方负责在初始化前清空旧节点。
     void Graph::Initialize(const SpaceTimePoint::TVector &start, const Goal &goal)
     {
         nodes_.emplace_back(-1, SpaceTimePoint(start, 0), NodeType::GUARD); // Add start
@@ -22,8 +24,12 @@ namespace GuidancePlanner
         goal_nodes_.push_back(&nodes_.back());
     }
 
+    /// 从已排序目标建立主流程的初始图。起点是 -1 号 guard，每个目标各自成为 k=N 的 GOAL。
+    /// 目标按输入顺序取 -2、-3 等 ID，并回写 Goal::node，后续可用图节点查找目标代价。
     void Graph::Initialize(const SpaceTimePoint::TVector &start, std::vector<Goal> &goals)
     {
+        // PRM 主流程使用这个多目标重载。初始图只有起点和目标，没有边；
+        // 目标按输入顺序取负 ID，同时回写 Goal::node，后续可用节点 ID 查成本。
         nodes_.emplace_back(-1, SpaceTimePoint(start, 0), NodeType::GUARD); // Add start
         start_node_ = &nodes_.back();
 
@@ -36,6 +42,8 @@ namespace GuidancePlanner
         }
     }
 
+    /// 将 node 按值追加到持有节点的 list，返回新元素地址，用于建立邻接。
+    /// 继续追加节点不会使现有地址失效。Clear 会释放所有节点。
     Node *Graph::AddNode(const Node &node)
     {
 
@@ -45,8 +53,12 @@ namespace GuidancePlanner
         return result;
     }
 
+    /// 输入必须恰好含两个端点。逐对比较两端的邻接项，按 ID 相同或两项均为 GOAL 判匹配。
+    /// 返回所有命中项在第一侧的指针，局部连接器去重依赖此交集缩小比较范围。
     std::vector<Node *> Graph::GetSharedNeighbours(const std::vector<Node *> &nodes)
     {
+        // 查两个端点邻接表的交集，返回第一侧的邻居。常用路径是通过相同 ID 找公共连接器；
+        // 两项都为 GOAL 时也视为匹配，这个分支检查的是邻居自身的类型。
         ROSTOOLS_ASSERT(nodes.size() == 2, "Expected 2 guards, but the number of nodes are not 2"); // Function only checks neighbours shared between 2 nodes
 
         std::vector<Node *> shared_neighbours;
@@ -65,6 +77,7 @@ namespace GuidancePlanner
         return shared_neighbours;
     }
 
+    /// 返回当前连接器 ID 计数值并递增。Clear 将计数恢复为 0。起点和目标 ID 在 Initialize 中另行分配。
     int Graph::GetNodeID()
     {
         int return_id = current_id_;
@@ -72,6 +85,8 @@ namespace GuidancePlanner
         return return_id;
     }
 
+    /// 将节点和 guard 的邻接边加到 PRM 调试标记，使用 (x,y,t) 坐标并按类型设置颜色。
+    /// 已替换连接器的点不绘制，节点总数另用于调试输出。
     void Graph::Visualize()
     {
         auto &ros_visuals = VISUALS.getPublisher("PRM");
@@ -127,12 +142,14 @@ namespace GuidancePlanner
         PRM_LOG("In total: " << num_guards << " Guards & " << num_connectors << " Connectors");
     }
 
+    /// 删除 list 中全部节点并重置自增 ID。所有旧图节点地址从此失效，起点和目标指针由随后 Initialize 重新设置。
     void Graph::Clear()
     {
         nodes_.clear();
         current_id_ = 0;
     }
 
+    /// 按 list 顺序将图节点交给流输出运算符。输出只包含节点文本，不遍历边或修改状态。
     void Graph::Print()
     {
         for (auto &node : nodes_)

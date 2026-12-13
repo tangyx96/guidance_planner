@@ -18,8 +18,11 @@
 
 namespace GuidancePlanner
 {
+  /// 将一条已筛选的几何路径和对应的样条封装成输出项。几何节点按值保存，连接器 ID 按阈值加偏移。
+  /// 初始化类别、颜色和历史选中标记，类别归属由 IdentifyPreviousHomologies 在封装后填写。
   GlobalGuidance::OutputTrajectory::OutputTrajectory(const GeometricPath &_path, const CubicSpline3D &_spline)
   {
+    // 保存节点副本供图重建后使用。复制的 CONNECTOR ID 加偏移，以区分本帧图重新分配的 ID。
     path = StandaloneGeometricPath(_path);
     for (auto &node : path.saved_nodes_)
     {
@@ -34,6 +37,8 @@ namespace GuidancePlanner
     color_ = -1;
   }
 
+  /// 从已有输出复制节点容器、样条、类别、颜色和选中标记。样条的内部共享指针按其复制规则传递。
+  /// 已偏移的连接器 ID 保持原值。此构造函数未为 is_new_topology_ 赋值。
   GlobalGuidance::OutputTrajectory::OutputTrajectory(const GlobalGuidance::OutputTrajectory &other)
   {
     path = StandaloneGeometricPath(other.path);
@@ -49,6 +54,8 @@ namespace GuidancePlanner
     color_ = other.color_;
   }
 
+  /// 为读取越界时构造备用输出。几何路径从 start 沿 x 正向取三点，时刻取 0、N/2 和 N。
+  /// 样条由 CubicSpline3D::Empty 单独生成。返回静态所有者中的引用，再次调用会替换该对象。
   GlobalGuidance::OutputTrajectory &GlobalGuidance::OutputTrajectory::Empty(const SpaceTimePoint::TVector &start, Config *config)
   {
     static std::unique_ptr<OutputTrajectory> empty_trajectory;
@@ -70,12 +77,15 @@ namespace GuidancePlanner
     return *empty_trajectory;
   }
 
+  /// 通过成员析构释放配置、图组件与输出容器。函数体中仅保留已注释的 profiler 收尾调用。
   GlobalGuidance::~GlobalGuidance()
   {
     /** @todo Fix profiler */
     // RosTools::Instrumentor::Get().EndSession();
   }
 
+  /// 读取参数并初始化 PRM、动态配置对象、颜色池和零初速度，再通过 Reset 建立初始状态。
+  /// 最后设置进程级 GSL 错误回调，使后续积分错误可由 Update 的异常分支处理。
   GlobalGuidance::GlobalGuidance()
   {
     LOG_INFO("Initializing Guidance Planner");
@@ -94,8 +104,12 @@ namespace GuidancePlanner
     gsl_set_error_handler(&IntegrationExceptionHandler);
   }
 
+  /// 拷贝动态预测和静态半空间，以本次载入的数据供下一次 Update 使用。
+  /// 短预测用末两项的位置差外推到 N+1 项，外推要求至少已有两项。保留超过时域长度的输入序列。
   void GlobalGuidance::LoadObstacles(const std::vector<Obstacle> &obstacles, const std::vector<Halfspace> &static_obstacles)
   {
+    // positions_[0] 是当前时刻，positions_[1..N] 是预测。短序列用最后一次位移外推，
+    // 因此进入补齐分支至少需要已有两个预测位置。长序列原样保留。
 
     obstacles_ = obstacles;
 
@@ -118,11 +132,13 @@ namespace GuidancePlanner
     //   learning_guidance_.LoadObstacles(obstacles, static_obstacles);
   }
 
+  /// 用调用方提供的半空间向量整体替换静态障碍。只更新静态数据，动态预测继续由 LoadObstacles 提供。
   void GlobalGuidance::LoadStaticObstacles(const std::vector<Halfspace> &static_obstacles)
   {
     static_obstacles_ = static_obstacles;
   }
 
+  /// 接收道路总宽度，按左右各一半转发给非对称宽度重载。此入口只绑定采样走廊，目标可另由 SetGoals 提供。
   void GlobalGuidance::SampleAlongReferencePath(double spline_start,
                                                 const std::shared_ptr<RosTools::Spline2D> &reference_path,
                                                 double road_width)
@@ -130,6 +146,8 @@ namespace GuidancePlanner
     SampleAlongReferencePath(spline_start, reference_path, road_width / 2., road_width / 2.);
   }
 
+  /// 以 spline_start 为纵向起点，以 N*DT*reference_velocity_ 为纵向范围，向 PRM 传入参考线及左右宽度。
+  /// 采样器保存参考线共享指针和区间参数，生成目标及设置 goals_set_ 的职责由其他入口处理。
   void GlobalGuidance::SampleAlongReferencePath(double spline_start,
                                                 const std::shared_ptr<RosTools::Spline2D> &reference_path,
                                                 double road_width_left, double road_width_right)
@@ -139,14 +157,20 @@ namespace GuidancePlanner
     prm_.SampleAlongReferencePath(reference_path, spline_start, s_best, road_width_left, road_width_right);
   }
 
+  /// 将总宽度均分成左右半宽，再调用走廊目标网格的完整重载。
   void GlobalGuidance::LoadReferencePath(double spline_start, std::shared_ptr<RosTools::Spline2D> reference_path, double road_width)
   {
     LoadReferencePath(spline_start, reference_path, road_width / 2., road_width / 2.);
   }
 
+  /// 生成参考线终端网格并切换采样器。要求本轮尚未设置目标、横向网格为奇数且纵向步长大于 0.05。
+  /// 沿参考线取纵向点，按切向旋转得到法向并施加左右宽度偏移。首行只放横向中心索引。
+  /// 纵向离末行一格增加 2 分，横向离中心索引一格增加 1 分。目标的时间由 PRM 统一设置为 N。
   void GlobalGuidance::LoadReferencePath(double spline_start, std::shared_ptr<RosTools::Spline2D> reference_path,
                                          double road_width_left, double road_width_right)
   {
+    // 在参考线从 spline_start 到 spline_start + N*DT*reference_velocity_ 的区间建立目标网格。
+    // 纵向离末行每远一格加 2 分，横向偏离中心索引每格加 1 分；首行仅保留中心索引。
     PRM_LOG("Global Guidance: Loading Reference Path and Setting Goal Locations");
 
     ROSTOOLS_ASSERT(!goals_set_, "Please set the goals via SetGoals or LoadReferencePath, but not both!"); // Goals should be set either by SetGoals or by LoadReferencePath, not both!
@@ -216,6 +240,8 @@ namespace GuidancePlanner
     prm_.SampleAlongReferencePath(reference_path, s_start, s_best, road_width_left, road_width_right);
   }
 
+  /// 拷贝显式目标及各自的代价，标记本轮目标已设置。
+  /// 连续设置会触发断言。Update 开始时重置该标记，PRM 载入数据时负责投影、过滤和排序。
   void GlobalGuidance::SetGoals(const std::vector<Goal> &goals)
   {
     ROSTOOLS_ASSERT(!goals_set_, "Please set the goals via SetGoals or LoadReferencePath, but not both!"); // Goals should be set either by SetGoals or by LoadReferencePath, not both!
@@ -223,6 +249,8 @@ namespace GuidancePlanner
     goals_ = goals;
   }
 
+  /// 保存机器人当前平面位置和航向，将标量速度分解为沿航向的二维向量。
+  /// 初速度供起点局部加速度检查和输出样条边界使用，投影后的起点由 PRM::LoadData 确定。
   void GlobalGuidance::SetStart(const Eigen::Vector2d &start, const double orientation, const double velocity)
   {
     start_ = start;
@@ -233,8 +261,13 @@ namespace GuidancePlanner
     //   learning_guidance_.SetStart(start, orientation, velocity);
   }
 
+  /// 执行一轮规划并用结果替换当前输出。装载输入后重建 PRM，按目标并行 DFS，再排序、全局去重。
+  /// 传播图节点后为入选路径拟合和可选优化样条，用历史路径匹配类别，按当前序列保留首项为默认选择。
+  /// 返回 true 表示已形成输出。零候选时清空历史与选择状态，积分异常分支清空几何路径和样条后返回 false。
   bool GlobalGuidance::Update()
   {
+    // 单帧主流程：重建时空 PRM、按目标枚举路径、按成本排序并去重、拟合样条、匹配历史类别。
+    // GraphSearch 的每目标路径限额和 KeepTopologyDistinctPaths 的全局输出限额共用 n_paths_。
     try
     {
       PROFILE_SCOPE("GlobalGuidance::Update");
@@ -283,7 +316,7 @@ namespace GuidancePlanner
           graph_search_.Search(graph, config_->n_paths_, L, cur_paths[g], graph.goal_nodes_[g]); // Find paths via a graph-search
         }
 
-        // Join all paths
+        // 每个目标有独立的候选容器，搜索结束后按 goal_nodes_ 的当前顺序汇总。
         for (auto &cur_path : cur_paths)
         {
           for (auto &path : cur_path)
@@ -303,10 +336,11 @@ namespace GuidancePlanner
 
         /* Sort the paths on performance */
         std::sort(paths_.begin(), paths_.end(),
+                  // 比较器按完整路径的标量代价升序排列，等分项没有额外规则。
                   [&](const GeometricPath &a, const GeometricPath &b)
                   { return PathSelectionCost(a) < PathSelectionCost(b); });
 
-        // Retrieve n_paths_ topology distinct paths from the sorted paths_
+        // 贪心保留排序靠前的代表。筛选阶段只做拓扑比较，局部可行性已在建图时处理。
         KeepTopologyDistinctPaths(paths_);
 
         // Print all paths
@@ -322,6 +356,7 @@ namespace GuidancePlanner
 
       if (paths_.size() == 0) // Stop here if no paths were found
       {
+        // 即使前面的日志提到上一条路径，此分支也会清空历史输出和选中状态，并返回失败。
         guidance_benchmarker.stop();
         processing_benchmarker.stop();
 
@@ -333,7 +368,7 @@ namespace GuidancePlanner
         return false;
       }
 
-      // For each path fit a spline
+      // 只为已保留的几何路径拟合样条，后续类别匹配仍使用几何路径。
       PRM_LOG("======== Cubic Splines ==========");
       {
         PROFILE_SCOPE("Cubic Splines");
@@ -371,7 +406,7 @@ namespace GuidancePlanner
 
         // outputs_ = config_->use_learning ? learning_outputs_ : heuristic_outputs_;
 
-        // By default the output is now the first element of outputs_
+        // 两套输出排序的调用均处于注释中。默认直接选全路径排序和去重后留下的第一个输出。
         auto &best_output = outputs_[0];
         selected_id_ = 0;
         if (best_output.previously_selected_)
@@ -415,9 +450,12 @@ namespace GuidancePlanner
     }
   }
 
+  /// 逐条用本帧环境比较当前输出和前一帧几何路径。等价时继承首个匹配项的类别 ID 和选中标记，颜色冲突时取新色。
+  /// 历史 ID 在分配新类别前占用。命中计数达到历史长度后停止匹配，单个历史项并未从候选集中移除。
   void GlobalGuidance::IdentifyPreviousHomologies(std::vector<GlobalGuidance::OutputTrajectory> &outputs)
   {
-    /** @note Find the output that is homologous with the previously selected trajectory */
+    // 用本帧环境比较当前和历史几何路径，继承首个匹配项的类别 ID 与选中标记。
+    // 命中时给计数器加一，但不会将历史项从后续候选中移除，因此可出现重复继承同一类别 ID。
 
     // Set up the new IDs
     IDAssigner id_assigner_(config_->n_paths_);
@@ -473,14 +511,20 @@ namespace GuidancePlanner
     }
   }
 
+  /// 通过末节点 ID 找目标代价，返回 1000*goal.cost - Length3D()，供完整候选按升序排序。
+  /// 同一目标代价下，长度更大的路径得分更低。局部连接器替换使用单独的 FirstPathIsBetter 规则。
   double GlobalGuidance::PathSelectionCost(const GeometricPath &path)
   {
+    // 全路径排序按该标量升序。保留上游的负长度项，因此目标成本相同时，较大的 Length3D 排在前面。
     return 1000. * Goal::FindGoalWithNode(*prm_.GetGoals(), path.GetEnd()).cost - path.Length3D();
     // return 1000 * path.nodes_.back()->point_.Pos()(0) - path.Length3D();
   }
 
+  /// 为现有输出计算目标代价、样条速度和加速度的加权和，历史选中项再乘一致性权重的倒数。
+  /// 按分数对索引排序并重排传入的数组，同时保存 sorted_indices_。Update 中的调用当前处于注释状态。
   void GlobalGuidance::OrderOutputByHeuristic(std::vector<OutputTrajectory> &outputs)
   {
+    // 保留的样条排序实现。当前 Update 未调用此函数，配置中的 selection_weights 不改变默认顺序。
     if (outputs.size() == 0)
       return;
 
@@ -507,6 +551,7 @@ namespace GuidancePlanner
     // Sort splines by the heuristic
     std::vector<int> indices(splines_.size());
     std::iota(indices.begin(), indices.end(), 0);
+    // 排序只移动索引，比较时仍从原始结果的下标读取已算好的代价。
     std::sort(indices.begin(), indices.end(), [&](const int a, const int b)
               { return heuristics[a] < heuristics[b]; });
     sorted_indices_ = indices;
@@ -518,6 +563,7 @@ namespace GuidancePlanner
     outputs = ordered_outputs;
   }
 
+  /// 保留学习式输出排序入口。当前函数仅接收并忽略 outputs，历史轨迹打包和服务评分流程保留在注释中。
   void GlobalGuidance::OrderOutputByLearning(std::vector<OutputTrajectory> &outputs)
   {
     (void)outputs;
@@ -610,6 +656,8 @@ namespace GuidancePlanner
     // }
   }
 
+  /// 在已排序的候选上执行贪心拓扑去重。先保留首项，后续每条路径只与已保留的代表比较。
+  /// 命中任一等价代表即跳过。保留数达到 n_paths_ 或候选用尽时，以代表序列原地替换 paths。
   void GlobalGuidance::KeepTopologyDistinctPaths(std::vector<GeometricPath> &paths)
   {
     PROFILE_FUNCTION();
@@ -617,7 +665,8 @@ namespace GuidancePlanner
     if (paths.size() == 0)
       return;
 
-    /** @note paths are sorted, so that the first occurence in the list is the best path and all equivalent further paths can be removed in favor of the first */
+    // 前置条件：paths 已按 PathSelectionCost 升序排列。保留第一条后，依次拿候选与所有已保留代表比较。
+    // 一次命中就淘汰候选；未命中任何代表才加入。达到 n_paths_ 即停止扫描，不再回到图中补搜。
 
     std::vector<GeometricPath> topology_distinct_paths; // Construct a new list with topology distinct paths
     topology_distinct_paths.emplace_back(paths.front());
@@ -643,6 +692,8 @@ namespace GuidancePlanner
     paths = topology_distinct_paths;
   }
 
+  /// 丢弃当前几何路径、样条和历史输出，并重置 PRM 的种子和旧节点。
+  /// 已存动态障碍继续占槽位，但预测被填成 (100,100)，长度为 N+1，半径置零。
   void GlobalGuidance::Reset()
   {
     PRM_LOG("Reset()");
@@ -666,6 +717,8 @@ namespace GuidancePlanner
     }
   }
 
+  /// 按当前输出下标返回内部对象引用，默认下标 0 对应排序后首项。调用方需提供非负下标。
+  /// 超过当前输出数时告警并返回 Empty 的备用对象，之后调用 Update 会重建当前输出数组。
   GlobalGuidance::OutputTrajectory &GlobalGuidance::GetGuidanceTrajectory(int trajectory_id)
   {
     if (trajectory_id >= (int)outputs_.size())
@@ -684,6 +737,7 @@ namespace GuidancePlanner
     return outputs_[trajectory_id]; // Return the guidance trajectory
   }
 
+  /// 保留按输出下标查询绕行方向的接口。当前实现对任意输出和目标返回空向量，路径补终点和 PRM 转发仍在注释中。
   std::vector<bool> GlobalGuidance::PassesRight(int output_id, const Eigen::Vector2d &goal)
   {
     return {};
@@ -700,6 +754,8 @@ namespace GuidancePlanner
     // return prm_.PassesRight(h_def_path); // Return the guidance trajectory
   }
 
+  /// 选择指定输出的几何路径，并和传入路径计算 Homology 连续差异。
+  /// 输出下标达到数组上界时返回 -1。调用方应传非负下标并使用 Homology 比较器。
   double GlobalGuidance::GetHomotopicCost(int output_id, const GeometricPath &path)
   {
     if (output_id >= (int)outputs_.size())
@@ -711,8 +767,11 @@ namespace GuidancePlanner
     return this->prm_.GetHomotopicCost(outputs_[output_id].path, path); // Return the guidance trajectory
   }
 
+  /// 先取消此前下标在历史数组中的选中标记，再按 topology_class 查找当前输出。
+  /// set_none 为真时仅清除选择。否则要求类别存在，并要求历史数组有其对应槽位，最后更新选中下标和历史标记。
   void GlobalGuidance::OverrideSelectedTrajectory(int topology_class, bool set_none)
   {
+    // 入参是拓扑类别 ID。在线性查找后用输出下标更新历史选中标记，输出顺序保持原样。
     if (selected_id_ != -1)
       previous_outputs_[selected_id_].previously_selected_ = false; // Undo the last selection
 
@@ -739,8 +798,11 @@ namespace GuidancePlanner
     }
   }
 
+  /// 将本轮实际生成的输出数量转换为 int 返回，用于遍历或判断是否有解。它由 DFS 成果和拓扑筛选结果决定。
   int GlobalGuidance::NumberOfGuidanceTrajectories() const { return (int)(outputs_.size()); }
 
+  /// 按当前几何路径顺序查找第一条与 path 拓扑等价的路径，返回其数组索引，全部不匹配时返回 -1。
+  /// 比较使用本轮 PRM 的环境和比较器。
   int GlobalGuidance::GetIdSamePath(const GeometricPath &path) // Not used!
   {
     for (size_t return_id = 0; return_id < this->paths_.size(); return_id++)
@@ -753,6 +815,8 @@ namespace GuidancePlanner
     return -1;
   }
 
+  /// 发布动态障碍、PRM 图和输出轨迹。highlight_selected 和 only_path_nr 控制轨迹高亮及单条过滤。
+  /// 启用 debug_visuals_ 时另外发布几何路径、样条控制点和距离参数化曲线。
   void GlobalGuidance::Visualize(bool highlight_selected, int only_path_nr)
   {
     PROFILE_SCOPE("GlobalGuidance::Visualize");
@@ -771,12 +835,16 @@ namespace GuidancePlanner
   }
 
   /** @brief Helper function*/
+  /// 把几何路径各条边的端点投影到 (x,y,t) 后加入传入的线标记。
+  /// 此函数仅追加线段，调用方负责分配颜色、厚度和发布时机。
   void GlobalGuidance::VisualizePath(RosTools::ROSLine &line, GeometricPath &path)
   {
     for (auto &connection : path.GetConnections())
       line.addLine(connection->getStart()->point_.MapToTime(), connection->getEnd()->point_.MapToTime());
   }
 
+  /// 为输出中的几何路径按类别颜色绘制时空折线。path_nr 为 -1 时绘制全部，其他值只显示匹配的下标。
+  /// 渲染使用 GeometricPath 的边端点，便于与样条输出图层对照。
   void GlobalGuidance::VisualizeGeometricPaths(int path_nr)
   {
     auto &path_visuals = VISUALS.getPublisher("guidance_planner/geometric_paths");
@@ -803,6 +871,7 @@ namespace GuidancePlanner
     path_visuals.publish();
   }
 
+  /// 遍历本轮已拟合的样条，委托每条样条绘制其原始和优化控制点及起点速度。各样条自行发布标记。
   void GlobalGuidance::VisualizeSplinePoints()
   {
     // CONTROL POINTS OF CUBIC SPLINES
@@ -810,6 +879,8 @@ namespace GuidancePlanner
       spline.Visualize();
   }
 
+  /// 将每个动态障碍在 k=0..N-1 的预测中心绘成时空圆柱，圆柱直径为两倍半径、高度为 DT。
+  /// 第三坐标用秒，透明度随预测步与配置变化。绘制完成后批量发布。
   void GlobalGuidance::VisualizeObstacles()
   {
     auto &obstacle_visuals = VISUALS.getPublisher("guidance_planner/obstacles_3d");
@@ -834,6 +905,8 @@ namespace GuidancePlanner
     obstacle_visuals.publish();
   }
 
+  /// 从样条取 (x,y,t) 点并连线，按选中历史或类别颜色绘制。可按数组下标只画一条，并按配置标注拓扑类别 ID。
+  /// 高亮分支读取对应的历史槽位，调用时需保证所显示下标在历史数组中可用。
   void GlobalGuidance::VisualizeTrajectories(bool highlight_selected, int path_nr)
   {
     auto &trajectory_visuals = VISUALS.getPublisher("guidance_planner/trajectories");
@@ -909,6 +982,8 @@ namespace GuidancePlanner
     trajectory_visuals.publish();
   }
 
+  /// 若有样条，取第一条的距离参数化平面路径，逐段以 0.1 的参数步长加线，最多遍历前 20 段。
+  /// 颜色按段区分，输出用于观察选中参考线形状。
   void GlobalGuidance::VisualizeDebug()
   {
     if (splines_.size() != 0)
@@ -945,6 +1020,7 @@ namespace GuidancePlanner
     }
   }
 
+  /// 将最近的建图耗时和后处理耗时追加到 DataSaver，再由 PRM 导出拓扑比较累计耗时。
   void GlobalGuidance::saveData(RosTools::DataSaver &data_saver) // Export data for analysis
   {
     data_saver.AddData("prm_runtime", BENCHMARKERS.getBenchmarker("PRM").getLast());
@@ -952,6 +1028,7 @@ namespace GuidancePlanner
     prm_.saveData(data_saver);
   }
 
+  /// 返回 Guidance Planner 计时器最近一次已记录的整轮耗时。
   double GlobalGuidance::GetLastRuntime()
   {
     return BENCHMARKERS.getBenchmarker("Guidance Planner").getLast();

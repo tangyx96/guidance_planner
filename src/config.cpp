@@ -20,6 +20,9 @@ namespace GuidancePlanner
   double Config::reference_velocity_ = 2.0; // Is updated based on rqt_reconfigure
   double Config::turning_radius_ = 0.5;     // Is updated based on rqt_reconfigure
 
+  /// 通过 ROS1 NodeHandle 或 ROS2 已登记节点读取规划参数，并将预测窗口和控制频率分别换算为 DT、CONTROL_DT。
+  /// 初始化采样预算、比较器、边的运动过滤、输出数、可视化和样条设置。连接类型精确匹配 Dubins 时启用 Dubins。
+  /// 样条控制点数传 -1 时改用 N。若配置项有显式缺省值，参数不存在时由 retrieveParameter 采用该值。
   Config::Config()
   {
 #ifdef MPC_PLANNER_ROS
